@@ -2754,12 +2754,14 @@ priv fn build_lane_assert_refused(
     }
 }
 
+@timeout(secs: 120)
 test "build cursor lock isolates lanes, blocks a second process, and skips read-only builds" {
     if std.os.target() is .Wasm { return }
     let is_posix = std.os.target() is .Linux | .MacOs
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        let root = std.os.temp_dir(sse_tmp(), "blood-build-lane-lock")?
-        defer { std.os.remove_all(root) ?? () }
+        let raw_root = std.os.temp_dir(sse_tmp(), "blood-build-lane-lock")?
+        defer { std.os.remove_all(raw_root) ?? () }
+        let root = std.sys.Fs.resolve(raw_root)?
         let db = "$root/db"
         let cache = k2_cache_dir(db)
         let .Some(wasm_hex) = qv2_target_cache_leaf(MTB_WASM) else { assert false; return }
@@ -2786,7 +2788,49 @@ test "build cursor lock isolates lanes, blocks a second process, and skips read-
         defer std.os.DirFd.close_quiet(move cache_fd)
         assert !objs_test_lock_is_busy(cache_fd, "build.lock", .ExclusiveNonBlocking)
         assert !objs_test_lock_is_busy(cache_fd, "image.lock", .ExclusiveNonBlocking)
+
+        // Uncreated host `--db` with an interior `.` segment is accepted and normalized.
+        let dot_db = "$root/new/./store"
+        let dot_cache = k2_cache_dir(dot_db)
+        {
+            let dot_lock = qv2_lock_build_lane(dot_db, .None, dot_cache, .Build)?
+            defer std.os.close_quiet(move dot_lock)
+            let dot_fd = std.os.DirFd.open_dir_nofollow("$root/new/store/k2-cache")?
+            defer std.os.DirFd.close_quiet(move dot_fd)
+            assert objs_test_lock_is_busy(dot_fd, "build.lock", .ExclusiveNonBlocking)
+        }
         if !is_posix { return }
+
+        // Accepted symlinked host `--db` roots share the target lock; dangling links fail closed.
+        let alias_db = "$root/db-alias"
+        std.os.symlink(db, alias_db)?
+        {
+            let held = qv2_lock_build_lane(alias_db, .None, k2_cache_dir(alias_db), .Build)?
+            defer std.os.close_quiet(move held)
+            assert objs_test_lock_is_busy(cache_fd, "build.lock", .ExclusiveNonBlocking)
+        }
+        let store_main = "$root/ws/.blood/store-main"
+        let store_link = "$root/ws/.blood/store"
+        std.sys.Fs.make_dir_all(store_main)?
+        objs_test_chmod(store_main, 0o700)?
+        std.os.symlink("store-main", store_link)?
+        {
+            let held = qv2_lock_build_lane(store_link, .None, k2_cache_dir(store_link), .Build)?
+            defer std.os.close_quiet(move held)
+            let sm_fd = std.os.DirFd.open_dir_nofollow(k2_cache_dir(store_main))?
+            defer std.os.DirFd.close_quiet(move sm_fd)
+            assert objs_test_lock_is_busy(sm_fd, "build.lock", .ExclusiveNonBlocking)
+        }
+        let missing_target = "$root/dangling-target"
+        let dangling_db = "$root/dangling-db"
+        std.os.symlink(missing_target, dangling_db)?
+        for bad_db in [dangling_db.clone(), "$dangling_db/sub"] {
+            match move (try qv2_lock_build_lane(bad_db, .None, k2_cache_dir(bad_db), .Build)) {
+                .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+                .Err(HostRefusal { text, .. }) => assert text.contains("refusing symbolic link")
+            }
+            assert !(std.sys.Fs.exists(missing_target) ?? true)
+        }
 
         // Unsafe lock files (symlink, directory, group-writable, hard link) are refused.
         let host_build = "$cache/build.lock"
