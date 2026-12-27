@@ -4739,7 +4739,6 @@ priv layer StagedStore(): StagedGate needs { std.sys.Fs } {
 }
 
 priv layer StagedFaultFs: std.sys.Fs needs { std.sys.Fs, StagedGate } {
-    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         StagedGate.before_stat(path.clone())
         StagedGate.on_stat(path.clone(), std.sys.Fs.stat(path)?)

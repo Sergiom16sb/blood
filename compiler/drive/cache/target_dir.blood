@@ -263,14 +263,6 @@ priv enum BuildLockLane {
     Image
 }
 
-/// Lock filename for `lane` inside the target cache root.
-priv fn BuildLockLane.leaf(lane: BuildLockLane) -> str {
-    match lane {
-        .Build => "build.lock"
-        .Image => "image.lock"
-    }
-}
-
 /// Open (creating if absent) `<db>` and `<db>/k2-cache` with safe POSIX modes (`0o755` when
 /// created, matching [[run_open_or_create_db_dir]] and [[qv2_check_target_dir_fd]]), returning the
 /// pinned `k2-cache` directory descriptor.
@@ -283,8 +275,7 @@ priv fn qv2_open_db_and_cache(
     let db_fd = run_open_or_create_db_dir(clean_db, euid)?
     defer std.os.DirFd.close_quiet(move db_fd)
     let cache_path = std.path.join_in(flavor, clean_db, K2_CACHE_LEAF)
-    let cache_fd = qv2_ensure_child_dir(db_fd, K2_CACHE_LEAF, cache_path, euid)?
-    move cache_fd
+    qv2_ensure_child_dir(db_fd, K2_CACHE_LEAF, cache_path, euid)?
 }
 
 /// Ensure `<db>` and `<db>/k2-cache` exist with safe POSIX modes (`0o755` when created, matching
@@ -294,21 +285,20 @@ priv fn qv2_ensure_db_and_cache(
     db: str,
     euid: u32,
 ) needs { std.os.Libc } fails { HostRefusal } {
-    let cache_fd = qv2_open_db_and_cache(db, euid)?
-    std.os.DirFd.close_quiet(move cache_fd)
+    std.os.DirFd.close_quiet(qv2_open_db_and_cache(db, euid)?)
 }
 
 /// Acquire the exclusive advisory lock for `lane` inside the target cache root (`<db>/k2-cache`
 /// for the host target, or `<db>/k2-cache/targets/<digest_hex>` for cross targets), creating
 /// missing parent directories with safe POSIX modes without creating `build/` or `image/`.
 /// Reuses [[acquire_dir_lock]] (`O_NOFOLLOW`, `O_CLOEXEC`, `0o600`, single-link owner-private,
-/// post-lock `FileId` check, never unlinked). Closing the returned descriptor releases the lane.
+/// `std.sys.Fs.lock`, post-lock `FileId` check, never unlinked). Closing the fd releases the lane.
 priv fn qv2_lock_build_lane(
     db: str,
     target_digest: Option<str>,
     target_root: str,
     lane: BuildLockLane,
-) -> std.os.Fd needs { std.os.Libc } fails { HostRefusal } {
+) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
     let euid = blood.drive_core.dir_cache_euid()
     let dir_fd: std.os.DirFd = match target_digest {
         .Some(hex) => match move qv2_open_target_cache_dir_for(db, hex, "", .EnsureCreated, euid)? {
@@ -322,7 +312,7 @@ priv fn qv2_lock_build_lane(
         .None => qv2_open_db_and_cache(db, euid)?
     }
     defer std.os.DirFd.close_quiet(move dir_fd)
-    let leaf = lane.leaf()
+    let leaf = match lane { .Build => "build.lock", .Image => "image.lock" }
     match move acquire_dir_lock(dir_fd, leaf, .ReadWriteCreate, .OwnerPrivate, .Exclusive) {
         .Acquired(fd) => {
             if !k2_std_same_dir(target_root, k2_std_fd_id(dir_fd)) {
