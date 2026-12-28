@@ -24,7 +24,7 @@
 - Terminal: `color.blood`
 - Threads: `thread.blood` (`Threads`, `Thread<T>`, `ThreadId`; backed by `../rt/thread.blood`, excluded from `Host`)
 - Runtime and capabilities: `caps.blood`, `telemetry.blood`
-- Other top-level services and facades: `host.blood`, `poll.blood`, `process.blood`, `signals.blood`, `win_process.blood`
+- Other top-level services and facades: `host.blood`, `poll.blood`, `process.blood`, `signals.blood`, `tun.blood`, `win_process.blood`
 
 Each root facade fronts the folder of the same name:
 
