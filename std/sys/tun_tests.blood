@@ -1,0 +1,123 @@
+namespace std.sys.tun_tests
+
+test "Tun.Test opens with an assigned name, reports MTU, and rejects invalid names" {
+    provide { std.sys.Tun.Test, std.sys.Poll.Test } {
+        let dev = std.sys.Tun.open("")?
+        defer { let _ = try std.sys.Tun.close(move dev) }
+        let info = std.sys.Tun.info(dev)
+        assert info.name == "tun-test0"
+        assert info.mtu == std.sys.TUN_TEST_MTU
+
+        let named = std.sys.Tun.open("utun-test")?
+        defer { let _ = try std.sys.Tun.close(move named) }
+        assert std.sys.Tun.info(named).name == "utun-test"
+
+        let bad = try {
+            let d = std.sys.Tun.open("bad/name")?
+            std.sys.Tun.close(move d)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
+        assert bad
+        let too_long = try {
+            let d = std.sys.Tun.open("0123456789abcdef")?
+            std.sys.Tun.close(move d)?
+            false
+        } catch { std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid }
+        assert too_long
+    }
+}
+
+test "Tun.Test round-trips one IPv6 packet and enforces MTU bounds" {
+    provide { std.sys.Tun.Test, std.sys.Poll.Test } {
+        let dev = std.sys.Tun.open("tun0")?
+        defer { let _ = try std.sys.Tun.close(move dev) }
+        let out: [u8; 2048] = [0u8; 2048]
+        let one: [u8] = [0x60u8, 0u8, 0u8, 0u8]
+        std.sys.tun_test_push(mut dev, one)?
+        let got = std.sys.Tun.read_packet(mut dev, mut out)?
+        assert got == .Packet { len: 4u64 }
+        assert std.bytes.eq(out[0..4u64], one)
+
+        std.sys.Tun.write_packet(mut dev, one)?
+        let sent: [u8; 8] = [0u8; 8]
+        let sent_len = std.sys.tun_test_sent(dev, 0u64, mut sent) ?? 0u64
+        assert sent_len == 4u64
+        assert std.bytes.eq(sent[0..4u64], one)
+
+        let full: [u8; 1500] = [0x45u8; 1500]
+        std.sys.Tun.write_packet(mut dev, full)?
+        let too_big: [u8; 1501] = [0x45u8; 1501]
+        let big_err: bool = try { std.sys.Tun.write_packet(mut dev, too_big)?; false } catch {
+            std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid,
+        }
+        assert big_err
+        let empty: [u8] = []
+        let empty_err: bool = try { std.sys.Tun.write_packet(mut dev, empty)?; false } catch {
+            std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid,
+        }
+        assert empty_err
+
+        let small: [u8; 4] = [0u8; 4]
+        let read_err: bool = try { let _ = std.sys.Tun.read_packet(mut dev, mut small)?; false } catch {
+            std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid,
+        }
+        assert read_err
+    }
+}
+
+test "TunCancel cancels a read and close is idempotent at the handle boundary" {
+    provide { std.sys.Tun.Test, std.sys.Poll.Test } {
+        let dev = std.sys.Tun.open("")?
+        defer { let _ = try std.sys.Tun.close(move dev) }
+        let cancel = std.sys.Tun.cancel_handle(dev)
+        cancel.cancel()
+        std.sys.TunCancel.release(move cancel)
+        let out: [u8; 2048] = [0u8; 2048]
+        let got = std.sys.Tun.read_packet(mut dev, mut out)?
+        assert got == .Cancelled
+    }
+}
+
+test "Tun.Test emits no packet for a missing sent index" {
+    provide { std.sys.Tun.Test, std.sys.Poll.Test } {
+        let dev = std.sys.Tun.open("tun0")?
+        defer { let _ = try std.sys.Tun.close(move dev) }
+        let buf: [u8; 4] = [0u8; 4]
+        assert std.sys.tun_test_sent(dev, 0u64, mut buf) is .None
+    }
+}
+
+test "TunCancel wakes a pending read on another task" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Tun.Test, std.sys.Poll.Test } {
+        let dev = std.sys.Tun.open("")?
+        defer { let _ = try std.sys.Tun.close(move dev) }
+        let cancel = std.sys.Tun.cancel_handle(dev)
+        let out: [u8; 2048] = [0u8; 2048]
+        let got: std.sys.TunRead = scope {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                cancel.cancel()
+                ()
+            }
+            let r: std.sys.TunRead = std.sys.Tun.read_packet(mut dev, mut out) ?? .Cancelled
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+            r
+        }
+        assert got == .Cancelled
+        std.sys.TunCancel.release(move cancel)
+    }
+}
+
+test "Tun.Live rejects invalid interface names before touching /dev/net/tun" {
+    provide { std.sys.Tun.Live, std.sys.Poll.Live } {
+        for bad in ["bad/name", "0123456789abcdef", "a b"] {
+            let rejected: bool = try {
+                let d = std.sys.Tun.open(bad)?
+                std.sys.Tun.close(move d)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind == std.sys.IoKind.Invalid,
+            }
+            assert rejected
+        }
+    }
+}

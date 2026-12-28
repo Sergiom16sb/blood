@@ -1,0 +1,405 @@
+/// Layer-3 TUN devices as a service: open an interface, exchange one complete IPv4/IPv6 packet at a
+/// time, report its name and MTU, and cancel a pending read or close deterministically.
+///
+/// The Linux backend opens `/dev/net/tun`, attaches with `TUNSETIFF` (`IFF_TUN | IFF_NO_PI`),
+/// reads the interface MTU with `SIOCGIFMTU`, and uses `std.sys.Poll` for wait/cancel. Other
+/// targets fail `ENOSYS` for now; [[std.sys.Tun.Test]] is an in-memory backend for tests.
+namespace std;
+
+/// Maximum interface name bytes in Linux `struct ifreq.ifr_name` including the trailing NUL.
+pub const std.sys.TUN_IFNAMESZ: u64 = 16u64;
+
+/// Linux `_IOW('T', 202, int)`: attach a TUN/TAP queue.
+pub const std.sys.TUNSETIFF: u64 = 0x4004_54cau64;
+
+/// Linux `SIOCGIFMTU` (`<linux/sockios.h>`): read an interface MTU.
+pub const std.sys.SIOCGIFMTU: u64 = 0x8921u64;
+
+/// Linux `TUNSETIFF` flags: layer-3 TUN without the 4-byte protocol-information prefix, so each
+/// read and write is one raw IPv4/IPv6 packet.
+pub const std.sys.IFF_TUN: u16 = 0x0001u16;
+pub const std.sys.IFF_NO_PI: u16 = 0x1000u16;
+
+/// Default MTU used by [[std.sys.Tun.Test]].
+pub const std.sys.TUN_TEST_MTU: u32 = 1500u32;
+
+/// Fake descriptor registered in [[std.sys.Tun.Test]]'s poller for receive-ready events.
+pub const std.sys.TUN_TEST_FD: i32 = 0x0054_554e;
+
+/// Poll token for the device's receive readiness.
+pub const std.sys.TUN_READ_TOKEN: std.sys.Token = std.sys.Token { raw: 0x5455_4e52_4541_4431u64 };
+
+/// Name and MTU of an open TUN interface.
+@derive(std.Eq)
+pub struct std.sys.TunInfo {
+    pub name: str,
+    pub mtu: u32,
+}
+
+/// One result of [[std.sys.Tun.read_packet]]: one complete packet, or a read cancelled by
+/// [[std.sys.TunCancel.cancel]] / `close`.
+@derive(std.Eq, Show, Copy)
+pub enum std.sys.TunRead {
+    Packet { len: u64 },
+    Cancelled,
+}
+
+/// An open TUN handle. `fd`/`raw` are absent in [[std.sys.Tun.Test]]; `test_rx` and `test_tx` are
+/// unused by live backends.
+pub struct std.sys.TunDevice {
+    priv poller: std.sys.Poller,
+    priv waker: std.sys.Waker,
+    priv fd: Option<std.os.Fd>,
+    priv raw: i32,
+    priv name: str,
+    priv mtu: u32,
+    priv test_rx: Vec<Vec<u8>>,
+    priv test_rx_head: u64,
+    priv test_tx: Vec<Vec<u8>>,
+}
+
+/// Shareable cancellation handle for a pending [[std.sys.Tun.read_packet]]. Obtain it with
+/// [[std.sys.Tun.cancel_handle]] and release it with [[std.sys.TunCancel.release]].
+pub struct std.sys.TunCancel {
+    priv waker: std.sys.Waker,
+}
+
+/// TUN packet I/O service. Addresses and routes are caller policy.
+pub shareable service std.sys.Tun default std.sys.Tun.Live {
+    /// Opens (or attaches to) a TUN interface. An empty `name` lets Linux pick `tun%d`; otherwise
+    /// `name` must fit in 15 bytes and contain no NUL or `/`.
+    fn open(name: str) -> std.sys.TunDevice fails { std.sys.IoError };
+    /// Interface name and MTU.
+    fn info(dev: view std.sys.TunDevice) -> std.sys.TunInfo;
+    /// Reads one complete IP packet into `out` and returns its length. Blocks until a packet
+    /// arrives or a cancellation is requested. `out.len` must be at least the interface MTU.
+    fn read_packet(mut dev: std.sys.TunDevice, mut out: [u8]) -> std.sys.TunRead fails { std.sys.IoError };
+    /// Writes one complete IP packet. Rejects empty packets and packets larger than the interface
+    /// MTU without touching the device.
+    fn write_packet(mut dev: std.sys.TunDevice, packet: [u8]) fails { std.sys.IoError };
+    /// A shareable cancellation handle for pending reads on `dev`.
+    fn cancel_handle(dev: view std.sys.TunDevice) -> std.sys.TunCancel;
+    /// Wakes any pending reader, releases the poller and closes the device.
+    fn close(move dev: std.sys.TunDevice) fails { std.sys.IoError };
+}
+
+/// Requests cancellation of a pending [[std.sys.Tun.read_packet]]. Safe to call from another
+/// thread; after the device is closed this is a no-op.
+pub fn std.sys.TunCancel.cancel(c: view std.sys.TunCancel) {
+    std.sys.Waker.wake(c.waker)
+}
+
+/// Releases this cancellation handle. The handle is not reusable afterwards.
+pub fn std.sys.TunCancel.release(move c: std.sys.TunCancel) {
+    std.sys.Waker.release(move c.waker)
+}
+
+/// Validates an interface name for Linux `TUNSETIFF`.
+priv fn tun_name_ok(name: str) -> bool {
+    if name.len > 15u64 { return false }
+    for i in 0..name.len {
+        let b = name.byte(i)
+        if b == 0u8 || b == '/' || b <= 32u8 || b >= 127u8 { return false }
+    }
+    true
+}
+
+/// Builds a zeroed `struct ifreq` with `name` in `ifr_name` and `flags` in `ifr_flags` (offset 16).
+priv fn tun_ifreq(name: str, flags: u16) -> std.os.SockValue {
+    let req: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    for i in 0..name.len {
+        req.bytes[i] = name.byte(i)
+    }
+    if name.len < std.sys.TUN_IFNAMESZ {
+        req.bytes[name.len] = 0u8
+    }
+    req.bytes[16] = (flags & 0xffu16).to_u8()
+    req.bytes[17] = (flags >> 8u16).to_u8()
+    req
+}
+
+/// Extracts the NUL-terminated `ifr_name` from `req`.
+priv fn tun_name_from_ifreq(req: std.os.SockValue) -> str {
+    let n: u64 = 0
+    while n < std.sys.TUN_IFNAMESZ && req.bytes[n] != 0u8 {
+        n += 1
+    }
+    std.bytes.to_str(req.bytes[0..n]) ?? ""
+}
+
+/// Queries the kernel interface MTU through an `AF_INET` datagram socket.
+priv fn tun_linux_mtu(name: str) -> u32 fails { std.sys.IoError } {
+    let sock_raw: i32 = try {
+        provide { std.os.Libc } { std.os.socket_of(std.os.SOCK_DGRAM)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "tun mtu"),
+    }
+    let sock: std.os.Fd = std.os.from_raw(sock_raw)
+    let req: std.os.SockValue = tun_ifreq(name, 0u16)
+    let rc: i32 = try {
+        provide { std.os.Libc } { std.os.Libc.ioctl(sock.borrow().raw_fd(), std.sys.SIOCGIFMTU, mut req)? }
+    } catch {
+        std.os.Errno { code } => {
+            provide { std.os.Libc } { std.os.close_quiet(move sock) };
+            fail std.sys.io_of(code, "tun mtu")
+        },
+    }
+    provide { std.os.Libc } { std.os.close_quiet(move sock) }
+    if rc < 0i32 { return 1500u32 }
+    std.bytes.load_u32_le(req.bytes, 16u64)
+}
+
+
+/// Wakes any pending reader, closes the poller, closes the optional OS descriptor, and releases
+/// the device's own waker reference. Returns the first close error, if any.
+priv fn tun_close_parts(mut poller: std.sys.Poller, move waker: std.sys.Waker, move fd: Option<std.os.Fd>) -> Option<std.sys.IoError> needs { std.sys.Poll } {
+    waker.wake()
+    let poll_err: Option<std.sys.IoError> = try {
+        std.sys.Poll.close(mut poller)?;
+        Option.None
+    } catch {
+        std.sys.IoError { kind, path } => Option.Some(std.sys.IoError { kind, path }),
+    }
+    match fd {
+        Option.Some(f) => provide { std.os.Libc } { std.os.close_quiet(move f) },
+        Option.None => (),
+    }
+    std.sys.Waker.release(move waker)
+    poll_err
+}
+
+/// Linux TUN implementation. Other targets fail `ENOSYS`.
+pub layer std.sys.Tun.Live: std.sys.Tun needs { std.sys.Poll } {
+    fn open(name: str) -> std.sys.TunDevice fails { std.sys.IoError } {
+        if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "tun") }
+        if !tun_name_ok(name) { fail std.sys.io(std.sys.IoKind.Invalid, name) }
+
+        let fd: std.os.Fd = try {
+            provide { std.os.Libc } { std.os.open("/dev/net/tun", std.os.O_RDWR, 0u32)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "/dev/net/tun"),
+        }
+
+        let req: std.os.SockValue = tun_ifreq(name, std.sys.IFF_TUN | std.sys.IFF_NO_PI)
+        let attach: Option<std.sys.IoError> = try {
+            provide { std.os.Libc } { std.os.Libc.ioctl(fd.borrow().raw_fd(), std.sys.TUNSETIFF, mut req)? };
+            Option.None
+        } catch {
+            std.os.Errno { code } => Option.Some(std.sys.io_of(code, "TUNSETIFF")),
+        }
+        if attach is Option.Some(err) {
+            provide { std.os.Libc } { std.os.close_quiet(move fd) };
+            fail err
+        }
+
+        let actual: str = tun_name_from_ifreq(req)
+        let mtu: u32 = try {
+            tun_linux_mtu(actual)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                provide { std.os.Libc } { std.os.close_quiet(move fd) };
+                fail std.sys.IoError { kind, path }
+            },
+        }
+
+        let poller: std.sys.Poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                provide { std.os.Libc } { std.os.close_quiet(move fd) };
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        let registered: Option<std.sys.IoError> = try {
+            std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.TUN_READ_TOKEN, std.sys.Interest.of(.Readable))?;
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.IoError { kind, path }),
+        }
+        if registered is Option.Some(err) {
+            std.sys.Poll.close(mut poller) ?? ();
+            provide { std.os.Libc } { std.os.close_quiet(move fd) };
+            fail err
+        }
+        let waker: std.sys.Waker = try {
+            poller.waker(std.sys.WAKE_TOKEN)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Poll.close(mut poller) ?? ();
+                provide { std.os.Libc } { std.os.close_quiet(move fd) };
+                fail std.sys.IoError { kind, path }
+            },
+        }
+        let raw: i32 = fd.borrow().raw_fd()
+        std.sys.TunDevice {
+            poller,
+            waker,
+            fd: .Some(fd),
+            raw,
+            name: actual,
+            mtu,
+            test_rx: Vec.new<Vec<u8>>(),
+            test_rx_head: 0u64,
+            test_tx: Vec.new<Vec<u8>>(),
+        }
+    }
+
+    fn info(dev: view std.sys.TunDevice) -> std.sys.TunInfo {
+        std.sys.TunInfo { name: dev.name.clone(), mtu: dev.mtu }
+    }
+
+    fn read_packet(mut dev: std.sys.TunDevice, mut out: [u8]) -> std.sys.TunRead fails { std.sys.IoError } {
+        if out.len < dev.mtu.to_u64() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "tun read buffer smaller than MTU")
+        }
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        loop {
+            let n: u64 = std.sys.Poll.wait(mut dev.poller, mut events, Option.None)?
+            for i in 0..n {
+                let ev = events[i]
+                if ev.token == std.sys.WAKE_TOKEN {
+                    return .Cancelled
+                }
+                if ev.token == std.sys.TUN_READ_TOKEN {
+                    if ev.error || ev.hangup {
+                        fail std.sys.io(std.sys.IoKind.BrokenPipe, "tun")
+                    }
+                    let got: i64 = try {
+                        provide { std.os.Libc } { std.os.Libc.read(dev.raw, mut out)? }
+                    } catch {
+                        std.os.Errno { code } => {
+                            if code == std.os.EINTR || code == std.os.EAGAIN { continue }
+                            fail std.sys.io_of(code, "tun")
+                        },
+                    }
+                    if got <= 0i64 { fail std.sys.io(std.sys.IoKind.BrokenPipe, "tun") }
+                    return .Packet { len: got.to_u64() }
+                }
+            }
+        }
+    }
+
+    fn write_packet(mut dev: std.sys.TunDevice, packet: [u8]) fails { std.sys.IoError } {
+        if packet.len == 0u64 || packet.len > dev.mtu.to_u64() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "tun packet size")
+        }
+        let got: i64 = try {
+            provide { std.os.Libc } { std.os.Libc.write(dev.raw, packet)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "tun"),
+        }
+        if got.to_u64() != packet.len {
+            fail std.sys.io(std.sys.IoKind.Invalid, "tun short write")
+        }
+    }
+
+    fn cancel_handle(dev: view std.sys.TunDevice) -> std.sys.TunCancel {
+        std.sys.TunCancel { waker: dev.waker.share() }
+    }
+
+    fn close(move dev: std.sys.TunDevice) fails { std.sys.IoError } {
+        let std.sys.TunDevice { poller, waker, fd, raw: _, name: _, mtu: _, test_rx: _, test_rx_head: _, test_tx: _ } = move dev
+        let err: Option<std.sys.IoError> = tun_close_parts(mut poller, move waker, move fd)
+        if err is Option.Some(e) { fail e }
+    }
+}
+
+/// In-memory TUN backend for deterministic tests. `write_packet` appends to a sent list;
+/// [[std.sys.tun_test_push]] injects a packet for `read_packet`.
+pub layer std.sys.Tun.Test: std.sys.Tun needs { std.sys.Poll } {
+    fn open(name: str) -> std.sys.TunDevice fails { std.sys.IoError } {
+        if !tun_name_ok(name) { fail std.sys.io(std.sys.IoKind.Invalid, name) }
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let reg_err: Option<std.sys.IoError> = try {
+            std.sys.Poll.register(mut poller, std.sys.TUN_TEST_FD, std.sys.TUN_READ_TOKEN, std.sys.Interest.of(.Readable))?;
+            Option.None
+        } catch {
+            std.sys.IoError { kind, path } => Option.Some(std.sys.IoError { kind, path }),
+        }
+        if reg_err is Option.Some(err) {
+            std.sys.Poll.close(mut poller) ?? ();
+            fail err
+        }
+        let waker: std.sys.Waker = poller.waker(std.sys.WAKE_TOKEN)?
+        let actual: str = if name.len == 0u64 { "tun-test0" } else { name.clone() }
+        std.sys.TunDevice {
+            poller,
+            waker,
+            fd: .None,
+            raw: -1i32,
+            name: actual,
+            mtu: std.sys.TUN_TEST_MTU,
+            test_rx: Vec.new<Vec<u8>>(),
+            test_rx_head: 0u64,
+            test_tx: Vec.new<Vec<u8>>(),
+        }
+    }
+
+    fn info(dev: view std.sys.TunDevice) -> std.sys.TunInfo {
+        std.sys.TunInfo { name: dev.name.clone(), mtu: dev.mtu }
+    }
+
+    fn read_packet(mut dev: std.sys.TunDevice, mut out: [u8]) -> std.sys.TunRead fails { std.sys.IoError } {
+        if out.len < dev.mtu.to_u64() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "tun read buffer smaller than MTU")
+        }
+        loop {
+            if dev.test_rx_head < dev.test_rx.len() {
+                let packet = dev.test_rx[dev.test_rx_head]
+                dev.test_rx_head += 1u64
+                let len: u64 = packet.len()
+                if len > out.len { fail std.sys.io(std.sys.IoKind.Invalid, "tun test packet exceeds buffer") }
+                let _ = std.slice.copy_bytes(mut out[0..len], packet.view_of())
+                return .Packet { len }
+            }
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+            let n: u64 = std.sys.Poll.wait(mut dev.poller, mut events, Option.None)?
+            for i in 0..n {
+                let ev = events[i]
+                if ev.token == std.sys.WAKE_TOKEN {
+                    return .Cancelled
+                }
+                if ev.token == std.sys.TUN_READ_TOKEN {
+                    continue
+                }
+            }
+        }
+    }
+
+    fn write_packet(mut dev: std.sys.TunDevice, packet: [u8]) fails { std.sys.IoError } {
+        if packet.len == 0u64 || packet.len > dev.mtu.to_u64() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "tun packet size")
+        }
+        dev.test_tx.push(std.slice.to_vec(packet))
+    }
+
+    fn cancel_handle(dev: view std.sys.TunDevice) -> std.sys.TunCancel {
+        std.sys.TunCancel { waker: dev.waker.share() }
+    }
+
+    fn close(move dev: std.sys.TunDevice) fails { std.sys.IoError } {
+        let std.sys.TunDevice { poller, waker, fd, raw: _, name: _, mtu: _, test_rx: _, test_rx_head: _, test_tx: _ } = move dev
+        let err: Option<std.sys.IoError> = tun_close_parts(mut poller, move waker, move fd)
+        if err is Option.Some(e) { fail e }
+    }
+}
+
+/// Test-only: injects one packet for [[std.sys.Tun.Test]]'s next read.
+pub fn std.sys.tun_test_push(mut dev: std.sys.TunDevice, packet: [u8]) fails { std.sys.IoError } {
+    if packet.len == 0u64 || packet.len > dev.mtu.to_u64() {
+        fail std.sys.io(std.sys.IoKind.Invalid, "tun packet size")
+    }
+    dev.test_rx.push(std.slice.to_vec(packet))
+    std.sys.test_poll_ready(mut dev.poller, std.sys.TUN_TEST_FD, std.sys.ReadySet.of(.Readable))?
+}
+
+/// Test-only: copies the `i`th packet written through [[std.sys.Tun.Test]] into `out` and returns
+/// its length, or `None` when `i` is out of range.
+pub fn std.sys.tun_test_sent(dev: view std.sys.TunDevice, i: u64, mut out: [u8]) -> Option<u64> {
+    if i >= dev.test_tx.len() { return .None }
+    let packet = dev.test_tx[i]
+    let len = packet.len()
+    if len > out.len { return .None }
+    let _ = std.slice.copy_bytes(mut out[0..len], packet.view_of())
+    .Some(len)
+}

@@ -1117,4 +1117,4 @@ priv fn set_mode(raw: i32, mode: std.sys.TtyMode) fails { std.sys.IoError } {
 /// provides so the code under it may name any of `Fs`, `Clock`, `Process`, `Net`, `Unix`,
 /// `Dns`, `Poll`, `Signals`, `Env`, `Stdio`, `Tty`, `Random` and `TlsRoots`. Name a new host
 /// layer `Service.Live`; the four `System*` names are older.
-pub layer std.sys.Host = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live }
+pub layer std.sys.Host = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Tun.Live, std.sys.Signals.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live }
