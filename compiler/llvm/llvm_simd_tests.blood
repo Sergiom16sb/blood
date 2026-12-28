@@ -4678,7 +4678,7 @@ priv fn fb_emit_host_ir(w: BirWire, isa: SimdIsa, cpu: str) -> str fails { std.M
 }
 
 priv fn fb_assert_ret_abi_64(ir: str, sym: str, w: u32) needs { std.test.Asserts } {
-    if w == 8u32 {
+    if w <= 8u32 {
         assert ir.contains("fastcc { i64 } ${sym}(")
     } else if w == 16u32 {
         assert ir.contains("fastcc { i64, i64 } ${sym}(")
@@ -4726,11 +4726,12 @@ priv fn fb_host_c_driver() -> str {
     out.push("  return 0;\n")
     out.push("}\n")
     out.push("int main(void) {\n")
+    // Unsupported v3/v4 legs exit 0 without executing checks; baseline x64 always runs.
     out.push("#if defined(__x86_64__) && defined(REQUIRE_V3)\n")
-    out.push("  if (!(__builtin_cpu_supports(\"avx2\") && __builtin_cpu_supports(\"bmi\") && __builtin_cpu_supports(\"bmi2\") && __builtin_cpu_supports(\"fma\") && __builtin_cpu_supports(\"movbe\") && __builtin_cpu_supports(\"lzcnt\") && __builtin_cpu_supports(\"f16c\"))) return 0;\n")
+    out.push("  if (!__builtin_cpu_supports(\"x86-64-v3\")) return 0;\n")
     out.push("#endif\n")
     out.push("#if defined(__x86_64__) && defined(REQUIRE_V4)\n")
-    out.push("  if (!(__builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512bw\") && __builtin_cpu_supports(\"avx512cd\") && __builtin_cpu_supports(\"avx512dq\") && __builtin_cpu_supports(\"avx512vl\"))) return 0;\n")
+    out.push("  if (!(__builtin_cpu_supports(\"x86-64-v3\") && __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512bw\") && __builtin_cpu_supports(\"avx512dq\") && __builtin_cpu_supports(\"avx512cd\") && __builtin_cpu_supports(\"avx512vl\"))) return 0;\n")
     out.push("#endif\n")
     out.push("  const uint64_t edges[] = {\n")
     out.push("    0ULL, 1ULL, ~0ULL, 0xffffffffULL, 0x5555555555555555ULL, 0xaaaaaaaaaaaaaaaaULL,\n")
@@ -4810,6 +4811,7 @@ test "LaneOpKind.FromBitmask emits exact IR, stays pure and MmPred.Full, and exe
 
     provide { std.os.Libc } {
         let cc = ir_judge_cc(); assert cc != ""
+        if std.os.windows() { return }
         let dir = std.os.temp_dir("/tmp", "blood-from-bitmask")?
         defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
 
@@ -4834,16 +4836,13 @@ test "LaneOpKind.FromBitmask emits exact IR, stays pure and MmPred.Full, and exe
 
         // Live host execution checking exact 0x00/0x01 bytes, sentinel bounds, high-bit masking, and round-trip.
         shard_test_write("$dir/main.c", fb_host_c_driver())?
-        let is_x64 = std.os.host_cpu() is std.os.CpuArch.X86_64
-        let host = if std.os.linux() {
-            if is_x64 { "x86_64-unknown-linux-gnu" } else { "aarch64-unknown-linux-gnu" }
-        } else {
-            if is_x64 { "x86_64-apple-darwin" } else { "aarch64-apple-darwin" }
-        }
-        let modes: Vec<(str, SimdIsa, str, str)> = if is_x64 {
+        let host = ir_judge_host_target()
+        let modes: Vec<(str, SimdIsa, str, str)> = if host.starts_with("x86_64-") {
             [("x64", .Generic, "x86-64", ""), ("v3", .X86Avx2, "x86-64-v3", "-DREQUIRE_V3"), ("v4", .X86Avx512Bw, "x86-64-v4", "-DREQUIRE_V4")]
-        } else {
+        } else if host.starts_with("aarch64-") {
             [("sw", .Generic, "", ""), ("neon", .Neon, "", "")]
+        } else {
+            return
         }
         for mi in 0..modes.len() {
             let (mode, isa, cpu, def_flag) = modes[mi].clone()
@@ -4858,7 +4857,10 @@ test "LaneOpKind.FromBitmask emits exact IR, stays pure and MmPred.Full, and exe
                 let ir_fb = fb_emit_host_ir(fb_wire(w, host, sid_fb, .Direct), isa, cpu)?
                 let sym_fb = fn_symbol(tsym(sid_fb))
                 fb_assert_ret_abi_64(ir_fb, sym_fb, w)
-                let body_fb = if w == 8u32 {
+                let body_fb = if w < 8u32 {
+                    let bits = w * 8u32
+                    "  %r = call fastcc { i64 } ${sym_fb}(i32 %m)\n  %w0 = extractvalue { i64 } %r, 0\n  %v = trunc i64 %w0 to i${bits}\n  store i${bits} %v, ptr %out, align 1"
+                } else if w == 8u32 {
                     "  %r = call fastcc { i64 } ${sym_fb}(i32 %m)\n  store { i64 } %r, ptr %out, align 1"
                 } else if w == 16u32 {
                     "  %r = call fastcc { i64, i64 } ${sym_fb}(i32 %m)\n  store { i64, i64 } %r, ptr %out, align 1"
@@ -4878,6 +4880,7 @@ test "LaneOpKind.FromBitmask emits exact IR, stays pure and MmPred.Full, and exe
             let ir_mm = fb_emit_host_ir(fb_wire(16, host, sid_mm, .MovemaskToFb), isa, cpu)?
             let sym_mm = fn_symbol(tsym(sid_mm))
             fb_assert_ret_abi_64(ir_mm, sym_mm, 16)
+            assert ir_mm.contains("fastcc { i64, i64 } ${sym_mm}(ptr ")
             ir_mm.push("\ndefine void @run_mmfb_16(ptr noalias nonnull align 1 %out, ptr readonly align 1 %in) nounwind {\nentry:\n  %r = call fastcc { i64, i64 } ${sym_mm}(ptr readonly align 1 %in)\n  store { i64, i64 } %r, ptr %out, align 1\n  ret void\n}\n")
             link_args.push(fb_compile_ir(cc, dir, "${mode}_mmfb_16", cpu_flags, ir_mm)?)
 
