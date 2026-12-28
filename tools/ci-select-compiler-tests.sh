@@ -797,6 +797,7 @@ while IFS= read -r f; do
       pick "compiler/llvm/llvm_buf_fill_tests.blood"
       pick "compiler/llvm/buf_separate_storage_tests.blood"
       pick "compiler/llvm/non_empty_buf_tests.blood"
+      pick "compiler/llvm/llvm_sibling_buf_noalias_tests.blood"
       ;;
     compiler/llvm/objc/block.blood) pick "compiler/llvm/objc_ir_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/objc/*) pick "compiler/llvm/objc_ir_tests.blood" ;;
@@ -846,6 +847,7 @@ while IFS= read -r f; do
     compiler/llvm/runtime/libc.blood) pick "compiler/llvm/llvm_runtime_c_tests.blood" ;;
     compiler/llvm/llvm_unit_input/verify.blood) pick "compiler/llvm/llvm_unit_keys_tests.blood" ;;
     compiler/llvm/variables.blood) pick "compiler/llvm/llvm_metadata_tests.blood" ;;
+    compiler/llvm/metadata/loops.blood|compiler/llvm/metadata/sibling_buf.blood) pick "compiler/llvm/llvm_metadata_tests.blood"; pick "compiler/llvm/llvm_sibling_buf_noalias_tests.blood" ;;
     compiler/lint/*_tests.blood|compiler/lint/*_test.blood|compiler/lint/*_spec.blood|compiler/lint/*/tests.blood|compiler/lint/tests.blood) ;;
     compiler/lint/rules/*) pick "compiler/lint/lint_tests.blood"; pick "compiler/drive/cli/eval_dx_tests.blood" ;;
     compiler/lint/*) pick "compiler/drive/cli/eval_dx_tests.blood" ;;
@@ -1044,6 +1046,14 @@ while IFS= read -r cf; do
       ;;
     compiler/llvm/runtime/sigs.blood|compiler/codegen/unit_input.blood)
       pick "compiler/llvm/ffi_callback_tests.blood"
+      ;;
+    compiler/llvm/llvm_rt_glue.blood|compiler/llvm/llvm_body.blood|\
+    compiler/llvm/llvm_unit/decls.blood|compiler/asm/native.blood|\
+    compiler/asm/native/own.blood)
+      pick "compiler/llvm/fork_emit_tests.blood"
+      ;;
+    compiler/eval/interp.blood|compiler/eval/vm_exec.blood)
+      pick "compiler/eval/fork_eval_tests.blood"
       ;;
     compiler/lint/types.blood|compiler/lint/copy_rules.blood|compiler/lint/copy_rules/*|\
     compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
